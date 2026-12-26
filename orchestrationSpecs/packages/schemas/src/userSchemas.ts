@@ -1738,8 +1738,31 @@ export const USER_REPLAYER_PROCESS_OPTIONS = withOtelExportOptions(z.object({
             "Common values: version_conflict_engine_exception, mapper_parsing_exception, " +
             "illegal_argument_exception, resource_already_exists_exception."),
     ...OTEL_EXPORT_OPTIONS,
+    preserveSourceGeneratedIds: z.boolean().optional()
+        .describe("For Elasticsearch and OpenSearch sources: replay writes that let the source generate the document " +
+            "ID (POST /<index>/_doc without an ID, and _bulk index or create lines without _id) with the ID the source " +
+            "generated, read from the captured source response, so later updates and deletes by ID find the same " +
+            "document on the target. Typed paths such as POST /<index>/<type> aren't selected. A selected request " +
+            "waits for its source response until it arrives, a later record on its Kafka partition is " +
+            "sourceResponseRetryWindowSeconds of broker time later, or a captured close or connection expiration " +
+            "ends the wait, so on a quiet partition it waits for the next record. A 409 on a rewritten single write " +
+            "finishes without a retry. A custom nonRetryableDocExceptionTypes list must include " +
+            "version_conflict_engine_exception for bulk create conflicts to stop retrying. Don't use with Amazon " +
+            "OpenSearch Serverless vector search or time series collections, which require service-generated IDs. " +
+            "IDs can't be recovered when the client filters _id out of bulk responses with filter_path, as the " +
+            "Beats and Logstash Elasticsearch outputs do by default.")
+        .changeRestriction('gated'),
     removeAuthHeader: z.boolean().default(false).optional()
         .describe("Remove the Authorization header from replayed requests without replacing it. Useful when the target uses a different auth mechanism (e.g. SigV4) configured separately.")
+        .changeRestriction('gated'),
+    requestFilterConfig: z.string().optional()
+        .describe("Inline request filter configuration as a JSON string: an object with one key, the predicate provider name, " +
+            "whose value configures the predicate (e.g. {\"JsonJMESPathPredicateProvider\":{\"script\":\"method != 'DELETE'\"}}). " +
+            "Requests that fail the predicate are skipped: nothing is sent to the target, the skip reason is recorded on the " +
+            "tuple, and replay continues with later requests. When this is not set and the target uses authConfig.sigv4, " +
+            "requests that SigV4 can't sign (no Host header, or an HTTP method the signer doesn't support) are skipped by " +
+            "default instead of being retried. Setting a filter replaces that default.")
+        .expert()
         .changeRestriction('gated'),
     speedupFactor: z.number()
         .refine(value => value > 0, "speedupFactor must be positive")
@@ -3752,6 +3775,22 @@ const OVERALL_MIGRATION_CONFIG_OBJECT = //validateOptionalDefaultConsistency
                             `a request transform that adds the x-amz-aoss-collection-name header to each request.`,
                         path: ['traffic', 'replayers', replayerName, 'toTarget']
                     });
+                }
+
+                // The rewrite reads Elasticsearch and OpenSearch document API responses. An S3 source's
+                // sourceLabel needn't name a configured source, so an unknown source isn't rejected.
+                if (rc.replayerConfig?.preserveSourceGeneratedIds) {
+                    const sourceName = proxies[rc.fromCapturedTraffic]?.source
+                        ?? s3Sources[rc.fromCapturedTraffic]?.sourceLabel;
+                    const sourceVersion = sourceName ? data.sourceClusters[sourceName]?.version : undefined;
+                    if (isSolrVersion(sourceVersion)) {
+                        ctx.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            message: `Replayer '${replayerName}' sets preserveSourceGeneratedIds, which supports only ` +
+                                `Elasticsearch and OpenSearch sources, but its source '${sourceName}' is ${sourceVersion}.`,
+                            path: ['traffic', 'replayers', replayerName, 'replayerConfig', 'preserveSourceGeneratedIds']
+                        });
+                    }
                 }
 
                 // When the target has sigv4 or basic auth, the workflow auto-derives the replayer's auth

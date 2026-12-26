@@ -27,7 +27,6 @@ import org.opensearch.migrations.replay.datahandlers.NettyPacketToHttpConsumer;
 import org.opensearch.migrations.replay.datahandlers.TransformedPacketReceiver;
 import org.opensearch.migrations.replay.datahandlers.http.HttpJsonTransformingConsumer;
 import org.opensearch.migrations.replay.datatypes.ByteBufListProducer;
-import org.opensearch.migrations.replay.datatypes.HttpRequestTransformationStatus;
 import org.opensearch.migrations.replay.identity.CancellationGrace;
 import org.opensearch.migrations.replay.identity.ConnectionProcessingId;
 import org.opensearch.migrations.replay.identity.ReplayRequestId;
@@ -131,7 +130,7 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
         @NonNull BiFunction<
             ConnectionProcessingId,
             IReplayContexts.IConnectionContext,
-            RequestReplayOwner.RequestPreparer<HttpMessageAndTimestamp.Request, P>
+            RequestReplayOwner.RequestPreparer<HttpMessageAndTimestamp.Request, P, HttpMessageAndTimestamp.Response>
         > requestPreparerFactory,
         @NonNull RequestReplayOwner.RetryPolicy<P, R, HttpMessageAndTimestamp.Response> retryPolicy,
         @NonNull TargetChannelFactory<P, R> targetChannelFactory,
@@ -168,7 +167,7 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
             @NonNull BiFunction<
                 ConnectionProcessingId,
                 IReplayContexts.IConnectionContext,
-                RequestReplayOwner.RequestPreparer<HttpMessageAndTimestamp.Request, P>
+                RequestReplayOwner.RequestPreparer<HttpMessageAndTimestamp.Request, P, HttpMessageAndTimestamp.Response>
             > requestPreparerFactory,
             @NonNull RequestReplayOwner.RetryPolicy<P, R, HttpMessageAndTimestamp.Response> retryPolicy,
             @NonNull TargetChannelFactory<P, R> targetChannelFactory,
@@ -228,7 +227,7 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
             @NonNull BiFunction<
                 ConnectionProcessingId,
                 IReplayContexts.IConnectionContext,
-                RequestReplayOwner.RequestPreparer<HttpMessageAndTimestamp.Request, P>
+                RequestReplayOwner.RequestPreparer<HttpMessageAndTimestamp.Request, P, HttpMessageAndTimestamp.Response>
             > requestPreparerFactory,
             @NonNull RequestReplayOwner.RetryPolicy<P, R, HttpMessageAndTimestamp.Response> retryPolicy,
             @NonNull TargetChannelFactory<P, R> targetChannelFactory,
@@ -896,7 +895,8 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
 
     public static RequestReplayOwner.RequestPreparer<
         HttpMessageAndTimestamp.Request,
-        NettyPacketToHttpConsumer.PreparedRequest
+        NettyPacketToHttpConsumer.PreparedRequest,
+        HttpMessageAndTimestamp.Response
     > deployedRequestPreparer(
         @NonNull Supplier<IJsonTransformer> transformerSupplier,
         IAuthTransformerFactory authTransformerFactory,
@@ -916,7 +916,8 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
 
     public static RequestReplayOwner.RequestPreparer<
         HttpMessageAndTimestamp.Request,
-        NettyPacketToHttpConsumer.PreparedRequest
+        NettyPacketToHttpConsumer.PreparedRequest,
+        HttpMessageAndTimestamp.Response
     > deployedRequestPreparer(
         @NonNull Supplier<IJsonTransformer> transformerSupplier,
         IAuthTransformerFactory authTransformerFactory,
@@ -964,7 +965,8 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
 
     static RequestReplayOwner.RequestPreparer<
         HttpMessageAndTimestamp.Request,
-        NettyPacketToHttpConsumer.PreparedRequest
+        NettyPacketToHttpConsumer.PreparedRequest,
+        HttpMessageAndTimestamp.Response
     > deployedRequestPreparer(
         @NonNull Supplier<IJsonTransformer> transformerSupplier,
         IAuthTransformerFactory authTransformerFactory,
@@ -1013,10 +1015,11 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
                         }
                     }
                     if (terminalFailure != null) {
-                        if (containsRequestFilterRejection(terminalFailure)) {
+                        var filtered = RequestFilteredException.findInCauseChain(terminalFailure);
+                        if (filtered.isPresent()) {
                             completion.complete(new RequestPreparationReady<>(
                                 null,
-                                HttpRequestTransformationStatus.skipped()
+                                filtered.get().toSkippedStatus()
                             ));
                         } else {
                             completion.completeExceptionally(terminalFailure);
@@ -1044,7 +1047,8 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
                                         transformed.transformedOutput
                                     ),
                                     "packet interval factory returned null"
-                                )
+                                ),
+                                sourceRequest instanceof SourceGeneratedIdPreparer.SingleWriteWithSourceId
                             );
                         var result = new RequestPreparationReady<>(
                             prepared,
@@ -1084,10 +1088,11 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
                         terminalFailure.addSuppressed(closeFailure);
                     }
                 }
-                if (containsRequestFilterRejection(terminalFailure)) {
+                var filtered = RequestFilteredException.findInCauseChain(terminalFailure);
+                if (filtered.isPresent()) {
                     completion.complete(new RequestPreparationReady<>(
                         null,
-                        HttpRequestTransformationStatus.skipped()
+                        filtered.get().toSkippedStatus()
                     ));
                 } else {
                     completion.completeExceptionally(terminalFailure);
@@ -1095,15 +1100,6 @@ public final class TrafficReplayerTopLevel<P extends AutoCloseable, R, T>
             }
             return preparationOperation(completion, settled);
         };
-    }
-
-    private static boolean containsRequestFilterRejection(Throwable failure) {
-        for (var current = failure; current != null; current = current.getCause()) {
-            if (current instanceof RequestFilteredException) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static RequestReplayOwner.PreparationOperation<

@@ -220,7 +220,10 @@ public class TrafficReplayer {
             names = {"--request-filter-config", "--requestFilterConfig"},
             arity = 1,
             description = "Configuration for request filtering. JSON array with one entry whose key is the "
-                + "predicate provider name. Requests failing the predicate are skipped (not sent to target).")
+                + "predicate provider name. Requests failing the predicate are skipped (not sent to target). "
+                + "When this is not set and " + SIGV_4_AUTH_HEADER_SERVICE_REGION_ARG + " is, requests that "
+                + "SigV4 cannot sign (no Host header, or an HTTP method the signer does not support) are skipped "
+                + "by default, with the reason recorded on the tuple.")
         private String requestFilterConfig;
 
         @Parameter(
@@ -339,6 +342,14 @@ public class TrafficReplayer {
             description = "Broker-time source-response retry window W in seconds")
         int sourceResponseRetryWindowSeconds =
             DEFAULT_SOURCE_RESPONSE_RETRY_WINDOW_SECONDS;
+        @Parameter(
+            required = false,
+            names = { "--preserve-source-generated-ids" },
+            arity = 0,
+            description = "Replay writes that let the source generate the document ID with the ID the source "
+                + "generated. Selected requests wait for their source response before preparation. A 409 on a "
+                + "rewritten single write finishes without a retry.")
+        boolean preserveSourceGeneratedIds;
         @Parameter(
             required = false,
             names = {
@@ -848,11 +859,17 @@ public class TrafficReplayer {
         String hostname,
         String userAgent,
         String requestTransformerConfig,
-        String requestFilterConfig
+        String requestFilterConfig,
+        boolean signsWithSigV4
     ) {
         Supplier<IJsonTransformer> base = () -> transformationLoader.getTransformerFactoryLoader(
             hostname, userAgent, requestTransformerConfig);
         if (requestFilterConfig == null || requestFilterConfig.isBlank()) {
+            if (signsWithSigV4) {
+                log.atInfo().setMessage("No request filter configured for a SigV4 target; "
+                    + "requests that can't be signed will be skipped").log();
+                return () -> new SigV4SignableRequestFilter(base.get());
+            }
             return base;
         }
         var requestFilter = new PredicateLoader().getPredicateFactoryLoader(requestFilterConfig);
@@ -1302,7 +1319,8 @@ public class TrafficReplayer {
             targetUri.getHost(),
             params.userAgent,
             requestTransformerConfig,
-            params.requestFilterConfig
+            params.requestFilterConfig,
+            params.useSigV4ServiceAndRegion != null
         );
         var responsePostProcessorSupplier =
             buildResponsePostProcessorSupplier(
@@ -1348,13 +1366,17 @@ public class TrafficReplayer {
             connectionId -> selectDeployedTargetEventLoop(eventLoops, connectionId),
             eventLoops,
             TrafficReplayerTopLevel.deployedOwnerTaskRunner(),
-            (connectionId, connectionContext) ->
-                TrafficReplayerTopLevel.deployedRequestPreparer(
+            (connectionId, connectionContext) -> {
+                var preparer = TrafficReplayerTopLevel.deployedRequestPreparer(
                     requestTransformerSupplier,
                     authTransformerFactory,
                     params.speedupFactor,
                     rootContext.getResourceOwnershipMetrics()
-                ),
+                );
+                return params.preserveSourceGeneratedIds
+                    ? new SourceGeneratedIdPreparer<>(preparer, rootContext.getSourceGeneratedIdMetrics())
+                    : preparer;
+            },
             new OpenSearchDefaultRetry(errorClassifier, retryPacing),
             (connectionId, eventLoop, connectionContext) ->
                 NettyPacketToHttpConsumer.create(
