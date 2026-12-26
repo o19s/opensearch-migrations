@@ -1586,7 +1586,7 @@ export const USER_PROXY_PROCESS_OPTIONS = withOtelExportOptions(z.object({
     // No .default(): an omitted value must stay out of the snapshot/replayer checksums so that
     // upgrading does not mark completed snapshots and backfills for reprocessing.
     suppressCaptureIfHeaderMissing: z.array(z.string().regex(HTTP_HEADER_NAME_PATTERN)).optional()
-        .describe("List of HTTP header names, matched case-insensitively. When a request is missing any of these headers, it is forwarded but not recorded. A header that is present with an empty value counts as present. For example, ['Host'] keeps requests without a Host header out of Kafka.")
+        .describe("List of HTTP header names, matched case-insensitively. A request missing any of these headers is forwarded to the source but not replayed. A header with an empty value counts as present. For example, ['Host'] excludes requests without a Host header. If a request's headers arrive in more than one read, some of its bytes may still be recorded in Kafka, but the replayer discards them.")
         .checksumFor('snapshot', 'replayer')
         .changeRestriction('gated'),
     suppressCaptureForMethod: z.string().default("").optional()
